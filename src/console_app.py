@@ -1,0 +1,1159 @@
+"""OpenCode Bypass - silent console that reports only real limit bypasses.
+
+On start it quietly:
+  - makes sure the background bypass workers are running (keeper + guard);
+  - wires OpenCode to the local proxy (only if the proxy is alive);
+  - closes an already open OpenCode, puts the "by Unkn0Wms1337" wordmark in place;
+  - opens OpenCode again.
+
+After that it stays quiet and prints one line only when a limit is actually bypassed
+(a new address was obtained). Nothing else is printed. Errors are still shown.
+
+Run with --worker keeper|guard to run a background worker (used internally).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SRC_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0)
+
+TITLE = "OpenCodeBypass by Unkn0Wms1337"
+
+LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+DEST_DIR = LOCAL_APPDATA / "opencodebypass"
+GUARD_LOG = DEST_DIR / "guard" / "guard.log"
+OPENCODE_LOG = Path.home() / ".local" / "share" / "opencode" / "log" / "opencode.log"
+SERVICE_FILE = Path.home() / ".config" / "opencode" / "service.json"
+
+PROXY_PORT = 41987
+PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
+PROXY_ARGS = f"--proxy-server={PROXY_URL} --proxy-bypass-list=127.0.0.1;localhost;::1;*.local"
+WORKERS = (("keeper", "warp_keeper.py"), ("guard", "zen_guard.py"))
+
+# "rotated #12: old -> new" (WARP), "Tor rotated #3: old -> new (msg)", "Custom proxy rotated #4: msg"
+_ROTATED = re.compile(r"(?:^|\s)(?:Tor |Custom proxy )?rotated #(\d+):\s*(.*)$")
+_STAMP = re.compile(r"^(\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+(.*)$")
+
+# The same phrases zen_guard looks for in OpenCode's log: they mean the free limit was just hit.
+_WALL_PATTERNS = (
+    "quotaexceeded",
+    "quota exceeded",
+    "quota_exceeded",
+    "free usage limit",
+    "free usage exceeded",
+    "freeusagelimiterror",
+    "rate limit exceeded",
+    "rate_limit_exceeded",
+    "429 too many requests",
+    "free-tier usage limit",
+    "too many requests",
+    "exceeded your current quota",
+    "usage limit reached",
+    "credits exhausted",
+    "status=429",
+    "status: 429",
+    "status 429",
+    "code=429",
+    "resource_exhausted",
+    "ratelimit",
+)
+_last_detection = 0.0
+_detection_lock = threading.Lock()
+_tray = None
+_IS_WIN = sys.platform == "win32"
+
+# Read positions are kept here so a "resume" copy (started when the console is closed with X)
+# can carry on exactly where the previous process stopped.
+_guard_offset: int | None = None
+_oc_offset: int | None = None
+_resume = False
+_startup_done = False
+_target_exe: Path | None = None   # OpenCode.exe this run is looking after
+_opencode_restarting = False      # true while this program itself closes/restarts OpenCode
+
+
+def _fatal(message: str) -> int:
+    print(message, flush=True)
+    # The window has no X button, so never wait forever: notice a key press, but leave on our own.
+    if sys.stdin and sys.stdin.isatty():
+        try:
+            import msvcrt
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+                    break
+                time.sleep(0.2)
+        except Exception:
+            pass
+    try:
+        if not _any_opencode_running():
+            _wire_service_proxy(False)
+            _stop_workers()
+    except Exception:
+        pass
+    return 1
+
+
+# ---------------------------------------------------------------------------------------------- console & tray
+def _console_hwnd() -> int:
+    if not _IS_WIN:
+        return 0
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetConsoleWindow())
+    except Exception:
+        return 0
+
+
+def _show_console() -> None:
+    hwnd = _console_hwnd()
+    if not hwnd:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.ShowWindow(hwnd, 5)  # SW_SHOW (also reveals a console created hidden)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _hide_console() -> None:
+    """Hide the console window (used only by the automatic safety fallbacks)."""
+    hwnd = _console_hwnd()
+    if not hwnd:
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
+def _lock_window() -> None:
+    """Take the close (X) and minimize items off the console's menu: the window stays open.
+
+    Windows greys out the title-bar buttons for items removed from the system menu, so the
+    console cannot be closed or minimized to the tray by accident. Re-applied every couple of
+    seconds because the menu can be rebuilt (e.g. after the console properties dialog).
+    """
+    hwnd = _console_hwnd()
+    if not hwnd:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+    except Exception:
+        return
+    SC_SIZE, SC_MINIMIZE, SC_CLOSE = 0xF000, 0xF020, 0xF060
+    while True:
+        try:
+            menu = user32.GetSystemMenu(hwnd, False)
+            if menu:
+                for item in (SC_CLOSE, SC_MINIMIZE, SC_SIZE):
+                    user32.DeleteMenu(menu, item, 0)
+        except Exception:
+            return
+        time.sleep(2.0)
+
+
+# Cached handle to this process's console screen buffer (works also for a console created hidden).
+_conout_handle = 0
+
+
+def _conout() -> int:
+    global _conout_handle
+    if _conout_handle:
+        return _conout_handle
+    if not _IS_WIN:
+        return 0
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        handle = kernel32.CreateFileW("CONOUT$", 0xC0000000, 3, None, 3, 0, None)
+        if handle and handle != ctypes.c_void_p(-1).value:
+            _conout_handle = int(handle)
+            return _conout_handle
+    except Exception:
+        pass
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetStdHandle(-11))
+    except Exception:
+        return 0
+
+
+def _bind_console() -> None:
+    """Point Python's streams at this process's own console (used by --resume).
+
+    The resume copy is started with its stdout/stderr on NUL, so without this it would
+    print into nothing and the console would stay blank when the user re-opens it.
+    """
+    if not _IS_WIN:
+        return
+    try:
+        out = open("CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1)
+        sys.stdout = out
+        sys.stderr = out
+    except Exception:
+        pass
+    try:
+        sys.stdin = open("CONIN$", "r", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def _clear() -> None:
+    if _IS_WIN:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class COORD(ctypes.Structure):
+                _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+            class SMALL_RECT(ctypes.Structure):
+                _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                            ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+            class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+                _fields_ = [("dwSize", COORD), ("dwCursorPosition", COORD),
+                            ("wAttributes", wintypes.WORD), ("srWindow", SMALL_RECT),
+                            ("dwMaximumWindowSize", COORD)]
+
+            kernel32 = ctypes.windll.kernel32
+            handle = _conout()
+            info = CONSOLE_SCREEN_BUFFER_INFO()
+            if handle and kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+                cells = info.dwSize.X * info.dwSize.Y
+                written = wintypes.DWORD()
+                origin = COORD(0, 0)
+                kernel32.FillConsoleOutputCharacterW(handle, ord(" "), cells, origin, ctypes.byref(written))
+                kernel32.FillConsoleOutputAttribute(handle, info.wAttributes, cells, origin,
+                                                    ctypes.byref(written))
+                kernel32.SetConsoleCursorPosition(handle, origin)
+                return
+        except Exception:
+            pass
+    try:
+        os.system("cls" if _IS_WIN else "clear")
+    except Exception:
+        pass
+
+
+def _asset(name: str) -> Path | None:
+    bases = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bases.append(Path(sys._MEIPASS))  # type: ignore[attr-defined]
+    bases.append(SRC_DIR)
+    for base in bases:
+        path = base / "assets" / name
+        if path.is_file():
+            return path
+    return None
+
+
+def _start_tray():
+    """Tray icon with show/hide/exit. Returns the icon or None when unavailable."""
+    global _tray
+    if not _IS_WIN:
+        return None
+    try:
+        import pystray
+        from PIL import Image
+    except Exception:
+        return None
+    path = _asset("opencodebypass.png") or _asset("opencodebypass.ico")
+    if not path:
+        return None
+    try:
+        image = Image.open(path)
+    except Exception:
+        return None
+
+    def on_show(icon, item):
+        _show_console()
+
+    def on_quit(icon, item):
+        try:
+            icon.stop()
+        finally:
+            _shutdown(0)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Показать консоль", on_show, default=True),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Выход", on_quit),
+    )
+    try:
+        icon = pystray.Icon("opencode-bypass", image, TITLE, menu)
+        icon.run_detached()
+        _tray = icon
+        return icon
+    except Exception:
+        return None
+
+
+def _stop_tray() -> None:
+    global _tray
+    icon, _tray = _tray, None
+    if icon is None:
+        return
+    try:
+        icon.stop()
+    except Exception:
+        pass
+
+
+def _resume_command() -> list[str]:
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(str(Path(__file__).resolve()))
+    cmd.append("--resume")
+    cmd.append(str(_guard_offset or 0))
+    cmd.append(str(_oc_offset or 0))
+    cmd.append("1" if _startup_done else "0")
+    return cmd
+
+
+def _spawn_resume() -> None:
+    """Start a hidden copy that keeps the app alive after the console window is closed."""
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0  # SW_HIDE: no second console flashes up
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    try:
+        subprocess.Popen(
+            _resume_command(),
+            cwd=str(Path(sys.executable).parent) if getattr(sys, "frozen", False) else str(SRC_DIR),
+            creationflags=flags,
+            startupinfo=info,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _install_close_to_tray() -> None:
+    """Clicking the console's X button hides the app in the tray instead of quitting.
+
+    Windows kills a console process as soon as its close handler returns, so the handler
+    hands everything over to a hidden "resume" copy of itself before letting go.
+    """
+    global _close_handler
+    if not _IS_WIN:
+        return
+    try:
+        import ctypes
+    except Exception:
+        return
+
+    def on_close(event: int) -> bool:
+        if event != 2:  # CTRL_CLOSE_EVENT only (not Ctrl+C / logoff / shutdown)
+            return False
+        _stop_tray()
+        _spawn_resume()
+        return True
+
+    prototype = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+    _close_handler = prototype(on_close)
+    try:
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(_close_handler, True)
+    except Exception:
+        _close_handler = None
+
+
+_close_handler = None
+
+
+_color_ok = False
+
+
+def _enable_ansi() -> None:
+    """Turn on VT escape sequences so green/red text works in the Windows console."""
+    global _color_ok
+    if not _IS_WIN:
+        _color_ok = bool(getattr(sys.stdout, "isatty", lambda: False)())
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = _conout()
+        mode = ctypes.c_uint32()
+        if handle and kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            _color_ok = True
+    except Exception:
+        _color_ok = False
+
+
+def _paint(text: str, code: str) -> str:
+    if not _color_ok:
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def _green(text: str) -> str:
+    return _paint(text, "92")
+
+
+def _red(text: str) -> str:
+    return _paint(text, "91")
+
+
+def _cursor_visible(visible: bool) -> None:
+    """Show/hide the console caret so it does not look like a stray underscore."""
+    if not _IS_WIN:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CONSOLE_CURSOR_INFO(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("bVisible", wintypes.BOOL)]
+
+        kernel32 = ctypes.windll.kernel32
+        handle = _conout()
+        info = CONSOLE_CURSOR_INFO()
+        if handle and kernel32.GetConsoleCursorInfo(handle, ctypes.byref(info)):
+            info.bVisible = bool(visible)
+            kernel32.SetConsoleCursorInfo(handle, ctypes.byref(info))
+    except Exception:
+        pass
+
+
+def _welcome() -> None:
+    _clear()
+    _enable_ansi()
+    _cursor_visible(False)
+    try:
+        print("   " + _green("Welcome") + " to OpenCodeBypass" + _red(" by Unkn0Wms1337"), flush=True)
+        tail = "\x1b[K" if _color_ok else "    "
+        for dots in ("", ".", "..", "...", "..", "."):
+            sys.stdout.write("\r   Loading" + dots + tail)
+            sys.stdout.flush()
+            time.sleep(0.30)
+        sys.stdout.write("\r" + ("\x1b[K" if _color_ok else " " * 40 + "\r"))
+        sys.stdout.flush()
+        print("   " + _green("Successfully") + ".", flush=True)
+        print("   You can start working.", flush=True)
+    finally:
+        _cursor_visible(True)
+
+
+# ---------------------------------------------------------------------------------------------- workers
+def _process_has(needle: str) -> bool:
+    try:
+        import psutil
+    except Exception:
+        return False
+    for proc in psutil.process_iter(["cmdline"]):
+        try:
+            cmd = " ".join(proc.info.get("cmdline") or []).lower()
+            if needle in cmd:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _worker_running(name: str) -> bool:
+    script = dict(WORKERS)[name]
+    return _process_has(script) or (_process_has("--worker") and _process_has(name))
+
+
+def _pythonw() -> str:
+    exe = Path(sys.executable)
+    if not getattr(sys, "frozen", False):
+        cand = exe.with_name("pythonw.exe")
+        if cand.is_file():
+            return str(cand)
+        return str(exe)
+    import shutil
+    found = shutil.which("pythonw") or shutil.which("python")
+    return found or ""
+
+
+def _start_worker(name: str, script: str) -> None:
+    flags = NO_WINDOW | DETACHED
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--worker", name]
+    else:
+        cmd = [_pythonw(), str(SRC_DIR / "console_app.py"), "--worker", name]
+    # BREAKAWAY_FROM_JOB keeps the worker alive if Windows put this console into a job object.
+    for extra in (0x01000000, 0):
+        try:
+            subprocess.Popen(cmd, cwd=str(SRC_DIR), creationflags=flags | extra, close_fds=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception:
+            continue
+
+
+def _stop_workers() -> None:
+    """Stop bypass workers left over from an older build so this build's code is used."""
+    try:
+        import psutil
+    except Exception:
+        return
+    victims = []
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if not name.startswith("python") and "opencodebypass" not in name:
+                continue
+            cmd = " ".join(proc.info.get("cmdline") or []).lower()
+            if ("warp_keeper.py" in cmd or "zen_guard.py" in cmd
+                    or ("--worker" in cmd and ("guard" in cmd or "keeper" in cmd))):
+                if proc.pid != os.getpid():
+                    victims.append(proc)
+        except Exception:
+            continue
+    for proc in victims:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if victims:
+        try:
+            psutil.wait_procs(victims, timeout=5)
+        except Exception:
+            pass
+
+
+def _remove_old_build() -> None:
+    """Delete a leftover OpenCodeBypass.old.exe from a hot swap once its workers are gone."""
+    try:
+        old = Path(sys.executable).with_name("OpenCodeBypass.old.exe")
+    except Exception:
+        return
+    for _ in range(20):
+        try:
+            if not old.is_file():
+                return
+            old.unlink()
+            return
+        except Exception:
+            time.sleep(0.25)
+
+
+def _ensure_workers() -> bool:
+    _stop_workers()
+    _remove_old_build()
+    _start_worker("keeper", dict(WORKERS)["keeper"])
+    _start_worker("guard", dict(WORKERS)["guard"])
+
+    for _ in range(40):  # up to ~10 s for the proxy to come up
+        if _port_open(PROXY_PORT):
+            break
+        time.sleep(0.25)
+
+    for _ in range(20):
+        if _worker_running("guard"):
+            return True
+        time.sleep(0.25)
+    return _worker_running("guard")
+
+
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except Exception:
+        return False
+
+
+def _wire_service_proxy(enable: bool) -> None:
+    try:
+        cfg: dict = {}
+        if SERVICE_FILE.is_file():
+            try:
+                cfg = json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                cfg = {}
+        if not isinstance(cfg.get("env"), dict):
+            cfg["env"] = {}
+        keys = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
+        if enable:
+            for key in keys:
+                cfg["env"][key] = PROXY_URL
+            for key in ("NO_PROXY", "no_proxy"):
+                cfg["env"][key] = "127.0.0.1,localhost,::1"
+        else:
+            for key in keys + ("NO_PROXY", "no_proxy"):
+                cfg["env"].pop(key, None)
+            if not cfg["env"]:
+                cfg.pop("env", None)
+        SERVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SERVICE_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------- OpenCode
+def _desktop_processes(exe: Path) -> list:
+    try:
+        import psutil
+    except Exception:
+        return []
+    target = str(exe).lower()
+    parent = str(exe.parent).lower() + os.sep
+    found = []
+    for proc in psutil.process_iter(["name", "exe"]):
+        try:
+            info = proc.info
+            if (info.get("name") or "").lower() != "opencode.exe":
+                continue
+            path = (info.get("exe") or "").lower()
+            if path and path != target and not path.startswith(parent):
+                continue
+            found.append(proc)
+        except Exception:
+            continue
+    return found
+
+
+def _close_opencode(exe: Path) -> bool:
+    procs = _desktop_processes(exe)
+    if not procs:
+        return True
+    for proc in procs:
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                           creationflags=NO_WINDOW)
+        except Exception:
+            pass
+    import psutil
+    _gone, alive = psutil.wait_procs(procs, timeout=8)
+    for proc in alive:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if alive:
+        psutil.wait_procs(alive, timeout=5)
+    for _ in range(20):
+        if not _desktop_processes(exe):
+            return True
+        time.sleep(0.25)
+    return not _desktop_processes(exe)
+
+
+def _apply_wordmark() -> None:
+    try:
+        import desktop_brand
+        if not desktop_brand.desktop_running():
+            desktop_brand._set_state(wordmark=True)
+    except Exception:
+        pass
+
+
+def _launch_opencode(exe: Path, proxied: bool) -> None:
+    """Start OpenCode fully detached from this console.
+
+    A process started normally inherits this console and Windows kills everything attached
+    to it when the console window is closed - so OpenCode would close together with the
+    console. DETACHED_PROCESS gives it no console of ours at all.
+    """
+    cmd = [str(exe)]
+    if proxied:
+        cmd += PROXY_ARGS.split()
+    base = dict(cwd=str(exe.parent), close_fds=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    flags = DETACHED | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        subprocess.Popen(cmd, creationflags=flags, **base)
+        return
+    except Exception:
+        pass
+    try:  # last resort: still better than nothing
+        subprocess.Popen(cmd, **base)
+        return
+    except Exception:
+        pass
+    if sys.platform == "win32" and hasattr(os, "startfile"):
+        try:
+            if proxied:
+                os.startfile(str(exe), arguments=PROXY_ARGS)  # type: ignore[attr-defined]
+            else:
+                os.startfile(str(exe))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------------------------- events
+def _detection(stamp: str = "") -> None:
+    """Clear the console and announce the moment the free limit is detected."""
+    global _last_detection
+    now = time.time()
+    with _detection_lock:
+        if now - _last_detection < 20:  # the same wall shows up in several log lines
+            return
+        _last_detection = now
+    _show_console()
+    _clear()
+    print(f"{stamp or time.strftime('%H:%M:%S')} Model limit detected.", flush=True)
+    print("Free messages have ended.")
+    print("Swapping ip. ~12s")
+    print()
+
+
+def _report(line: str) -> None:
+    """Print one line, and only for a real bypass (a new address was obtained)."""
+    match = _STAMP.match(line)
+    stamp, message = (match.group(1)[6:], match.group(2)) if match else ("", line)
+    lowered = message.lower()
+    if "wall detected" in lowered or "hit the free limit" in lowered:
+        _detection(stamp)
+        return
+    hit = _ROTATED.search(message)
+    if not hit:
+        return
+    prefix = f"{stamp} " if stamp else ""
+    print(f"{prefix}Limit bypass successfully", flush=True)
+    print("Going to work!")
+    print()
+
+
+def _follow() -> None:
+    """Tail guard.log from the end and report only bypasses; never replay old events."""
+    global _guard_offset
+    offset = _guard_offset or 0
+    if not offset:
+        try:
+            offset = GUARD_LOG.stat().st_size
+        except OSError:
+            offset = 0
+
+    while True:
+        try:
+            if not GUARD_LOG.is_file():
+                time.sleep(1.0)
+                offset = 0
+                _guard_offset = 0
+                continue
+            size = GUARD_LOG.stat().st_size
+            if size < offset:  # the log was rotated or truncated
+                offset = 0
+            if size > offset:
+                with GUARD_LOG.open("r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                    offset = fh.tell()
+                _guard_offset = offset
+                for line in chunk.splitlines():
+                    _report(line)
+            time.sleep(1.0)
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            time.sleep(2.0)
+
+
+def _follow_opencode() -> None:
+    """Tail OpenCode's own log and report the free limit the moment it appears."""
+    global _oc_offset
+    offset = _oc_offset or 0
+    if not offset:
+        try:
+            offset = OPENCODE_LOG.stat().st_size
+        except OSError:
+            offset = 0
+
+    while True:
+        try:
+            if not OPENCODE_LOG.is_file():
+                time.sleep(2.0)
+                offset = 0
+                _oc_offset = 0
+                continue
+            size = OPENCODE_LOG.stat().st_size
+            if size < offset:
+                offset = 0
+            if size > offset:
+                with OPENCODE_LOG.open("r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read(1024 * 1024)
+                    offset = fh.tell()
+                _oc_offset = offset
+                if any(pattern in chunk.lower() for pattern in _WALL_PATTERNS):
+                    _detection()
+            time.sleep(1.0)
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            time.sleep(2.0)
+
+
+# ---------------------------------------------------------------------------------------------- resume
+def _resume_startup() -> None:
+    """Finish what the closed console was doing, then make sure OpenCode is running.
+
+    Closing the window with X can land in the middle of the start-up sequence (OpenCode is
+    killed, patched and started again). Without this the app would vanish and leave OpenCode
+    closed. Now a hidden copy completes the sequence in the background.
+    """
+    global _startup_done, _target_exe
+    time.sleep(2.0)
+    try:
+        import desktop_brand
+        folder = desktop_brand.desktop_dir()
+    except Exception:
+        _startup_done = True
+        return
+    if not folder:
+        _startup_done = True
+        return
+    exe = folder / "OpenCode.exe"
+    _target_exe = exe
+
+    if not _startup_done:
+        if _close_opencode(exe):
+            _ensure_workers()
+            proxied = _port_open(PROXY_PORT)
+            _wire_service_proxy(proxied)
+            _apply_wordmark()
+            if not _launch_opencode_verified(exe, proxied) and proxied:
+                _wire_service_proxy(False)
+                if not _launch_opencode_verified(exe, False):
+                    try:
+                        import desktop_brand
+                        fixed, _ = desktop_brand.restore_all()
+                    except Exception:
+                        fixed = False
+                    if not (fixed and _launch_opencode_verified(exe, False)):
+                        print("OpenCode не запустился — запустите его вручную.", flush=True)
+        _startup_done = True
+        return
+
+    # Start-up had finished: normally OpenCode is untouched. Only if it is gone
+    # (e.g. it was still being restarted when the window closed) start it again.
+    if _desktop_processes(exe):
+        time.sleep(3.0)
+        if _desktop_processes(exe):
+            return
+    proxied = _port_open(PROXY_PORT)
+    _wire_service_proxy(proxied)
+    _launch_opencode(exe, proxied)
+
+
+# ---------------------------------------------------------------------------------------------- main
+def _worker_main(name: str) -> int:
+    if name == "keeper":
+        import warp_keeper
+        return warp_keeper.main()
+    if name == "guard":
+        import zen_guard
+        return zen_guard.main()
+    return 2
+
+
+def _set_title() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW(TITLE)
+    except Exception:
+        pass
+
+
+def _launch_opencode_verified(exe: Path, proxied: bool) -> bool:
+    """Start OpenCode and wait until its process is actually there."""
+    _launch_opencode(exe, proxied)
+    for _ in range(40):          # up to ~20 s
+        if _desktop_processes(exe):
+            return True
+        time.sleep(0.5)
+    return bool(_desktop_processes(exe))
+
+
+def _is_main_process(proc) -> bool:
+    """Electron helpers (renderer, GPU, utility, crashpad) carry --type=, the main app does not."""
+    try:
+        cmd = " ".join(proc.cmdline() or [])
+    except Exception:
+        cmd = ""
+    return "--type=" not in cmd
+
+
+def _opencode_main_processes(exe: Path) -> list:
+    return [proc for proc in _desktop_processes(exe) if _is_main_process(proc)]
+
+
+def _any_opencode_running() -> bool:
+    try:
+        import psutil
+    except Exception:
+        return False
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if (proc.info.get("name") or "").lower() != "opencode.exe":
+                continue
+            if _is_main_process(proc):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _shutdown(code: int = 0) -> None:
+    """Close down without ever leaving OpenCode without network.
+
+    OpenCode is started through the local proxy (both --proxy-server and service.json env),
+    so the proxy worker must stay alive while OpenCode runs. If OpenCode is gone, everything
+    is stopped and the proxy settings are removed so the next OpenCode starts on the normal net.
+    """
+    if _any_opencode_running():
+        _stop_tray()
+        os._exit(code)
+    _wire_service_proxy(False)
+    _stop_workers()
+    _stop_tray()
+    os._exit(code)
+
+
+def _watch_proxy(exe: Path) -> None:
+    """Keep OpenCode online: if the local proxy dies, restart it; if it stays down, reload OpenCode."""
+    while not _startup_done:
+        time.sleep(0.5)
+    time.sleep(20.0)          # OpenCode is still starting and the proxy is allowed to blip
+    fails = 0
+    while True:
+        time.sleep(15.0)
+        if _port_open(PROXY_PORT):
+            fails = 0
+            continue
+        fails += 1
+        if fails <= 3:
+            _start_worker("keeper", dict(WORKERS)["keeper"])
+            continue
+        _wire_service_proxy(False)
+        print("Локальный прокси остановился — перезапускаю OpenCode без прокси.", flush=True)
+        global _opencode_restarting
+        try:
+            if _desktop_processes(exe) and _opencode_proxied(exe):
+                _opencode_restarting = True
+                _close_opencode(exe)
+                if not _launch_opencode_verified(exe, False):
+                    print("OpenCode не запустился — запустите его вручную.", flush=True)
+        except Exception:
+            pass
+        finally:
+            _opencode_restarting = False
+        return
+
+
+def _opencode_proxied(exe: Path) -> bool:
+    """True when the running OpenCode was started through our local proxy."""
+    for proc in _desktop_processes(exe):
+        try:
+            if f"--proxy-server={PROXY_URL}" in " ".join(proc.cmdline() or []):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _watch_opencode_exit(exe: Path) -> None:
+    """Exit the bypass console as soon as OpenCode itself is closed.
+
+    Only the main OpenCode process counts: Electron's helper processes (renderer, GPU,
+    crashpad) can linger for a few seconds and must not keep the console alive.
+    """
+    while not _startup_done:
+        time.sleep(0.2)
+    while True:
+        if not _opencode_restarting:
+            try:
+                alive = bool(_opencode_main_processes(exe))
+            except Exception:
+                alive = True
+            if not alive:
+                print("OpenCode закрыт — программа завершается.", flush=True)
+                _shutdown(0)
+        time.sleep(0.3)
+
+
+def _watch_loop(exe: Path | None = None) -> int:
+    """Run the two log tailers: guard.log in this thread, OpenCode's log in another."""
+    threading.Thread(target=_follow_opencode, daemon=True).start()
+    if exe is not None:
+        threading.Thread(target=_watch_opencode_exit, args=(exe,), daemon=True).start()
+    try:
+        _follow()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _stop_tray()
+    return 0
+
+
+def _install_repair_entry() -> None:
+    """At logon, drop proxy settings left behind by a crash/reboot when no proxy is running."""
+    if sys.platform != "win32":
+        return
+    try:
+        import winreg
+    except Exception:
+        return
+    if getattr(sys, "frozen", False):
+        cmd = f'"{sys.executable}" --fix-stale'
+    else:
+        py = _pythonw()
+        if not py:
+            return
+        cmd = f'"{py}" "{SRC_DIR / "console_app.py"}" --fix-stale'
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run",
+                            0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "OpenCodeBypassFix", 0, winreg.REG_SZ, cmd)
+    except Exception:
+        pass
+
+
+def _fix_stale_proxy() -> int:
+    """If the local proxy isn't listening, make sure OpenCode isn't pointed at it."""
+    if _port_open(PROXY_PORT):
+        return 0
+    _wire_service_proxy(False)
+    # OpenCode may already be running with the dead proxy inherited at launch: reload it.
+    try:
+        import desktop_brand
+        folder = desktop_brand.desktop_dir()
+    except Exception:
+        folder = None
+    if not folder:
+        return 0
+    exe = folder / "OpenCode.exe"
+    try:
+        if _opencode_main_processes(exe):
+            _close_opencode(exe)
+            _launch_opencode(exe, False)
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    global _resume, _guard_offset, _oc_offset, _startup_done, _target_exe
+
+    argv = sys.argv[1:]
+    if argv[:1] == ["--fix-stale"]:
+        return _fix_stale_proxy()
+    if argv[:1] == ["--worker"]:
+        return _worker_main(argv[1] if len(argv) > 1 else "")
+
+    if argv[:1] == ["--resume"]:
+        # Started by the close handler: the console is already hidden, just keep working.
+        _resume = True
+        try:
+            _guard_offset = int(argv[1]) or None
+            _oc_offset = int(argv[2]) or None
+        except (IndexError, ValueError):
+            pass
+        try:
+            _startup_done = argv[3] == "1"
+        except IndexError:
+            _startup_done = False
+        _bind_console()
+        _set_title()
+        _start_tray()
+        threading.Thread(target=_resume_startup, daemon=True).start()
+        try:
+            import desktop_brand
+            folder = desktop_brand.desktop_dir()
+            exe = folder / "OpenCode.exe" if folder else None
+        except Exception:
+            exe = None
+        if exe is not None:
+            _target_exe = exe
+            threading.Thread(target=_watch_proxy, args=(exe,), daemon=True).start()
+        return _watch_loop(exe)
+
+    _set_title()
+    _welcome()
+    _start_tray()
+    _install_close_to_tray()
+    _install_repair_entry()
+    threading.Thread(target=_lock_window, daemon=True).start()
+
+    try:
+        import desktop_brand
+        folder = desktop_brand.desktop_dir()
+    except Exception as exc:
+        return _fatal(f"Ошибка: {exc}")
+    if not folder:
+        return _fatal("OpenCode Desktop не найден.")
+    exe = folder / "OpenCode.exe"
+    _target_exe = exe
+
+    # Close OpenCode first: the workers are restarted next and the proxy blips for a moment.
+    if not _close_opencode(exe):
+        return _fatal("OpenCode не закрылся. Закройте его вручную и запустите снова.")
+
+    workers_ok = _ensure_workers()
+    proxied = _port_open(PROXY_PORT)
+    _wire_service_proxy(proxied)   # also clears stale proxy settings when it is down
+
+    _apply_wordmark()
+
+    started = _launch_opencode_verified(exe, proxied)
+    if not started and proxied:
+        # The proxy itself may be what keeps OpenCode from starting: open it without one.
+        _wire_service_proxy(False)
+        started = _launch_opencode_verified(exe, False)
+        proxied = False
+        if started:
+            print("OpenCode открыт без прокси — обход в этот раз не подключился.", flush=True)
+    if not started:
+        # Last resort: an interrupted wordmark patch is the only thing we changed in OpenCode.
+        try:
+            import desktop_brand
+            fixed, _ = desktop_brand.restore_all()
+        except Exception:
+            fixed = False
+        if fixed:
+            _wire_service_proxy(False)
+            started = _launch_opencode_verified(exe, False)
+            if started:
+                print("OpenCode запущен без надписи by Unkn0Wms1337.", flush=True)
+    if not started:
+        return _fatal("OpenCode не запустился.")
+
+    if not workers_ok:
+        print("Фоновый обход не запустился — OpenCode будет работать без обхода.", flush=True)
+
+    _startup_done = True
+    threading.Thread(target=_watch_proxy, args=(exe,), daemon=True).start()
+    return _watch_loop(exe)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

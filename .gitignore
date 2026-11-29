@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller output
+build/
+dist/
+*.spec
+OpenCodeBypass.exe
+OpenCodeBypass.old.exe
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
