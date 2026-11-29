@@ -85,9 +85,17 @@ OpenCodeBypass\
   src\assets\             иконка и картинка программы
   build_console.ps1       сборка OpenCodeBypass.exe
   OpenCodeBypass.bat      запуск из исходников
-  OpenCodeBypass.exe      собранная программа
+  OpenCodeBypass.exe      собранная программа (в git не входит)
   README.md
 ```
+
+## Репозиторий
+
+Исходники: <https://github.com/Unkn0Wms1337/OpenCodeBypass>
+
+В этой сборке отключены все обращения к внешнему серверу автора
+(общий список адресов Turbo и анонимная статистика) — обход работает
+полностью локально, только WARP и Tor.
 
 ## Файлы
 
