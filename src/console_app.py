@@ -79,6 +79,11 @@ _WALL_PATTERNS = (
 )
 _last_detection = 0.0
 _detection_lock = threading.Lock()
+# A limit was detected: the guard now changes the address. The success line is printed only when
+# the guard confirms that the new address really answers — at most once per detected limit.
+_pending_bypass_until = 0.0
+_pending_lock = threading.Lock()
+BYPASS_WINDOW = 300.0
 _tray = None
 _IS_WIN = sys.platform == "win32"
 
@@ -133,10 +138,25 @@ def _show_console() -> None:
     try:
         import ctypes
         user32 = ctypes.windll.user32
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW (also reveals a console created hidden)
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE: also brings back a minimized window
         user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
+
+
+def _keep_visible() -> None:
+    """Never let the console stay minimized or hidden: restore it as soon as it disappears."""
+    while True:
+        try:
+            hwnd = _console_hwnd()
+            if hwnd:
+                import ctypes
+                user32 = ctypes.windll.user32
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        except Exception:
+            pass
+        time.sleep(1.0)
 
 
 def _hide_console() -> None:
@@ -325,67 +345,6 @@ def _stop_tray() -> None:
         icon.stop()
     except Exception:
         pass
-
-
-def _resume_command() -> list[str]:
-    cmd = [sys.executable]
-    if not getattr(sys, "frozen", False):
-        cmd.append(str(Path(__file__).resolve()))
-    cmd.append("--resume")
-    cmd.append(str(_guard_offset or 0))
-    cmd.append(str(_oc_offset or 0))
-    cmd.append("1" if _startup_done else "0")
-    return cmd
-
-
-def _spawn_resume() -> None:
-    """Start a hidden copy that keeps the app alive after the console window is closed."""
-    info = subprocess.STARTUPINFO()
-    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    info.wShowWindow = 0  # SW_HIDE: no second console flashes up
-    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-    try:
-        subprocess.Popen(
-            _resume_command(),
-            cwd=str(Path(sys.executable).parent) if getattr(sys, "frozen", False) else str(SRC_DIR),
-            creationflags=flags,
-            startupinfo=info,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
-
-
-def _install_close_to_tray() -> None:
-    """Clicking the console's X button hides the app in the tray instead of quitting.
-
-    Windows kills a console process as soon as its close handler returns, so the handler
-    hands everything over to a hidden "resume" copy of itself before letting go.
-    """
-    global _close_handler
-    if not _IS_WIN:
-        return
-    try:
-        import ctypes
-    except Exception:
-        return
-
-    def on_close(event: int) -> bool:
-        if event != 2:  # CTRL_CLOSE_EVENT only (not Ctrl+C / logoff / shutdown)
-            return False
-        _stop_tray()
-        _spawn_resume()
-        return True
-
-    prototype = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
-    _close_handler = prototype(on_close)
-    try:
-        ctypes.windll.kernel32.SetConsoleCtrlHandler(_close_handler, True)
-    except Exception:
-        _close_handler = None
 
 
 _close_handler = None
@@ -709,12 +668,14 @@ def _launch_opencode(exe: Path, proxied: bool) -> None:
 # ---------------------------------------------------------------------------------------------- events
 def _detection(stamp: str = "") -> None:
     """Clear the console and announce the moment the free limit is detected."""
-    global _last_detection
+    global _last_detection, _pending_bypass_until
     now = time.time()
     with _detection_lock:
         if now - _last_detection < 20:  # the same wall shows up in several log lines
             return
         _last_detection = now
+    with _pending_lock:
+        _pending_bypass_until = now + BYPASS_WINDOW
     _show_console()
     _clear()
     print(f"{stamp or time.strftime('%H:%M:%S')} Model limit detected.", flush=True)
@@ -723,21 +684,33 @@ def _detection(stamp: str = "") -> None:
     print()
 
 
+def _confirmed(stamp: str) -> None:
+    """Print the bypass line once, and only after the guard verified that the new address works."""
+    global _pending_bypass_until
+    now = time.time()
+    with _pending_lock:
+        if _pending_bypass_until <= now:
+            return  # a rotation on its own (proactive hop, retry) is not a bypass
+        _pending_bypass_until = 0.0
+    _show_console()
+    prefix = f"{stamp} " if stamp else ""
+    print(f"{prefix}Limit bypass successfully", flush=True)
+    print("Going to work!")
+    print()
+
+
 def _report(line: str) -> None:
-    """Print one line, and only for a real bypass (a new address was obtained)."""
+    """React to one guard.log line: a detected limit, or a verified working address."""
     match = _STAMP.match(line)
     stamp, message = (match.group(1)[6:], match.group(2)) if match else ("", line)
     lowered = message.lower()
     if "wall detected" in lowered or "hit the free limit" in lowered:
         _detection(stamp)
         return
-    hit = _ROTATED.search(message)
-    if not hit:
-        return
-    prefix = f"{stamp} " if stamp else ""
-    print(f"{prefix}Limit bypass successfully", flush=True)
-    print("Going to work!")
-    print()
+    # The guard checks the new address in its own hidden chat before touching the user's chats:
+    # "it answered" (the check worked) or "'continue' arrived in chat" (the chat answered).
+    if "it answered" in lowered or ("arrived in chat" in lowered and "continue" in lowered):
+        _confirmed(stamp)
 
 
 def _follow() -> None:
@@ -1071,7 +1044,8 @@ def main() -> int:
         return _worker_main(argv[1] if len(argv) > 1 else "")
 
     if argv[:1] == ["--resume"]:
-        # Started by the close handler: the console is already hidden, just keep working.
+        # Compatibility: the console is never hidden in the background any more, so this is
+        # only accepted for old shortcuts; it behaves like a normal start without a window.
         _resume = True
         try:
             _guard_offset = int(argv[1]) or None
@@ -1100,9 +1074,9 @@ def main() -> int:
     _set_title()
     _welcome()
     _start_tray()
-    _install_close_to_tray()
     _install_repair_entry()
     threading.Thread(target=_lock_window, daemon=True).start()
+    threading.Thread(target=_keep_visible, daemon=True).start()
 
     try:
         import desktop_brand
