@@ -94,6 +94,7 @@ $ArgsList = @(
     "--hidden-import", "wg_manager",
     "--hidden-import", "chat_handoff",
     "--hidden-import", "ip_probe",
+    "--hidden-import", "ip_race",
     "--hidden-import", "opencode_extras",
     "--hidden-import", "usage_stats",
     "--hidden-import", "ouc_firewall",

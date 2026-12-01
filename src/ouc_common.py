@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 
 APP_NAME = "opencodebypass"
-VERSION = "4.0.4"
+VERSION = "4.0.5"
 BRAND = "opencodebypass"
 # The message opencodebypass sends into a chat to make the model pick the work back up after a limit.
 # (chat_handoff's CONTINUE_MSG is something else: the hand-off note into a brand new chat.)

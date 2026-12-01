@@ -182,7 +182,7 @@ def check_ip(model: str, ip: str = "", wait: float = WAIT_SECONDS) -> tuple[str,
     found, ended_at = None, 0.0
     deadline = time.time() + wait
     while time.time() < deadline:
-        time.sleep(1.0)
+        time.sleep(0.4)
         if not sid:
             try:
                 m = re.search(r'"sessionID"\s*:\s*"(ses_[A-Za-z0-9]+)"', LOG_FILE.read_text("utf-8", errors="replace"))

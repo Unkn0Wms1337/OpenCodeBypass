@@ -358,6 +358,72 @@ def _test_ip_first_enabled() -> bool:
         return True
 
 
+# --------------------------------------------------------------- hop-ahead verified race (src/ip_race.py)
+# Instead of one slow hop followed by one slow test, dial fast, test right away, and re-dial
+# immediately when the address comes back used up - usually inside the advertised ~12 s, with
+# a hard cap if the first two candidates are spent. Setting "ip_race" (on by default).
+RACE_BUDGET = 12.0      # the "~12s" promise from the console
+RACE_HARD_CAP = 22.0    # only spent candidates may run into this
+RACE_TRIES = 3
+
+
+def _race_enabled() -> bool:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return bool(data.get("ip_race", True)) if isinstance(data, dict) else True
+    except Exception:
+        return True
+
+
+def _race_commit(state: dict, ip: str, verdict: str, now: int, change, tag: str) -> None:
+    """Take the raced address as the hop result, and carry its verdict into the resume flow."""
+    state["last_hop"] = now
+    state["last_ok_hop"] = time.time()
+    state["current"] = ip
+    state["hops"] = int(state.get("hops", 0) or 0) + 1
+    change.used = True
+    _count_new_ip(state)
+    if verdict == "spent":
+        _blacklist_add(state, ip)
+    if verdict in ("works", "spent"):
+        # _dispatch_auto_resume would only re-run the very same test: hand it the result instead.
+        state["pre_verified"] = {"ip": ip, "at": time.time(), "verdict": verdict}
+    _save_state(state)
+    try:
+        from ouc_common import LANE_DIR
+        (LANE_DIR / "edge_reroll").write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
+    append_log(GUARD_LOG_FILE, f"{tag} race hop #{state['hops']}: {ip} — {verdict}")
+    _dispatch_auto_resume(state)
+
+
+def _race(state: dict, dial, model: str, tag: str, now: int, change) -> bool:
+    """True when the race produced a committed address; False = normal rotation should run."""
+    if not _test_ip_first_enabled() or not model:
+        return False
+    try:
+        import ip_probe
+        import ip_race
+    except Exception as exc:
+        append_log(GUARD_LOG_FILE, f"{tag} race unavailable ({exc})")
+        return False
+
+    def verify(ip: str, timeout: float) -> str:
+        verdict, _note = ip_probe.check_ip(model, ip=ip, wait=timeout)
+        if verdict == ip_probe.SPENT:
+            _blacklist_add(state, ip)
+        return verdict
+
+    ip, verdict = ip_race.race(dial, verify, budget=RACE_BUDGET, hard_cap=RACE_HARD_CAP,
+                               max_tries=RACE_TRIES,
+                               log=lambda m: append_log(GUARD_LOG_FILE, f"{tag} race: {m}"))
+    if not ip or not verdict:
+        return False
+    _race_commit(state, ip, verdict, now, change, tag)
+    return True
+
+
 def _probe_model(sids: list[str]) -> str:
     """The model of the first waiting chat (or the latest chat), as provider/model#variant."""
     try:
@@ -396,6 +462,14 @@ def _test_ip_first(state: dict, sids: list[str]) -> str:
     """'works', 'spent' or 'unknown' ('unknown' = send 'continue' as before 3.8)."""
     if not _test_ip_first_enabled():
         return "unknown"
+    mark = state.get("pre_verified")
+    if (isinstance(mark, dict) and mark.get("verdict") in ("works", "spent")
+            and mark.get("ip") == str(state.get("current") or "")
+            and time.time() - float(mark.get("at") or 0) <= 60):
+        state.pop("pre_verified", None)
+        _save_state(state)
+        append_log(GUARD_LOG_FILE, f"the race already tested this address: {mark['verdict']}")
+        return str(mark["verdict"])
     try:
         import ip_probe
     except Exception as exc:
@@ -877,6 +951,22 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
 
     # 1. Tor Network mode: new circuit, and check the new exit isn't one we already saw used up today
     if mode == "tor":
+        if _race_enabled():
+            try:
+                import ip_race
+                old_ip_t = str(state.get("current") or "")
+
+                def _tor_dial() -> str:
+                    _tor_skip_used_up(state)          # keep used-up exits out of the next circuits
+                    cand = ip_race.dial_tor()
+                    if not cand or cand == old_ip_t or _is_burnt(state, cand):
+                        return ""                     # same or spent exit: ask for another circuit
+                    return cand
+
+                if _race(state, _tor_dial, _probe_model(_resumable(state)), "Tor", now, change):
+                    return
+            except Exception as exc:
+                append_log(GUARD_LOG_FILE, f"Tor ip race failed: {exc}")
         try:
             from tor_manager import get_active_tor_target, rotate_tor_circuit
             target = get_active_tor_target()
@@ -946,6 +1036,30 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
     _save_state(state)
     if mode == "warp" and not fresh:
         _turbo_report("warp", old_v6)   # through WARP itself, before the hop changes the address
+
+    # Hop-ahead race: dial quickly, test each candidate at once, re-dial spent ones immediately.
+    # On success it has committed the address and resumed the chats; on failure: the slow road below.
+    if _race_enabled():
+        try:
+            import ip_race
+
+            race_model = _probe_model(_resumable(state))
+
+            def _warp_dial() -> str:
+                cand = ip_race.dial_warp(warp_bin, max_wait=6.0)
+                if not cand:
+                    return ""
+                if old_prefix and normalize_v6_64(cand) == old_prefix:
+                    return ""          # Cloudflare handed back the same /64: hop again
+                if _is_burnt(state, cand):
+                    return ""          # seen used up today (here or by other users): hop again
+                return cand
+
+            with keeper_pause_ctx("zen-guard", seconds=90):
+                if _race(state, _warp_dial, race_model, "WARP", now, change):
+                    return
+        except Exception as exc:
+            append_log(GUARD_LOG_FILE, f"WARP ip race failed: {exc}")
 
     new_v6 = ""
     tor_fallback = ""
