@@ -46,7 +46,10 @@ def race(dial, verify, budget=12.0, hard_cap=22.0, max_tries=3, log=None):
             continue
         left = max(2.0, hard_cap - (time.time() - start))
         try:
-            verdict = verify(cand, min(8.0, left))
+            # A 'spent' answer lands in seconds (the limit error is stored right away); a 'works'
+            # answer needs the model itself to reply, and slow models can take half a minute.
+            # The timeout is only a ceiling - check_ip returns the moment there is an answer.
+            verdict = verify(cand, min(20.0, left))
         except Exception as exc:
             say(f"race try {tries}: test failed ({exc})")
             return cand, "unknown"

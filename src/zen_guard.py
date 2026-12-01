@@ -363,7 +363,7 @@ def _test_ip_first_enabled() -> bool:
 # immediately when the address comes back used up - usually inside the advertised ~12 s, with
 # a hard cap if the first two candidates are spent. Setting "ip_race" (on by default).
 RACE_BUDGET = 12.0      # the "~12s" promise from the console
-RACE_HARD_CAP = 22.0    # only spent candidates may run into this
+RACE_HARD_CAP = 30.0    # only spent candidates and slow answers may run into this
 RACE_TRIES = 3
 
 
