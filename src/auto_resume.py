@@ -19,7 +19,7 @@ _SRC = Path(__file__).resolve().parent
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from ouc_common import GUARD_DIR, LANE_DIR, SERVICE_PROXY_PORT, _is_desktop_exe, find_opencode_cli, opencode_db_path
+from ouc_common import GUARD_DIR, LANE_DIR, RESUME_MSG, SERVICE_PROXY_PORT, _is_desktop_exe, find_opencode_cli, opencode_db_path
 
 AUTO_RESUME_FLAG = LANE_DIR / "auto_resume.flag"
 
@@ -101,7 +101,7 @@ def send_continue_keystroke(reload_first: bool = True) -> bool:
                 if reload_first:
                     subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "key", "--clearmodifiers", "ctrl+r"], capture_output=True, timeout=2.0)
                     time.sleep(1.2)
-                subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "type", "--clearmodifiers", "continue"], capture_output=True, timeout=2.0)
+                subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "type", "--clearmodifiers", RESUME_MSG], capture_output=True, timeout=2.0)
                 subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "opencode", "key", "--clearmodifiers", "Return"], capture_output=True, timeout=2.0)
                 return True
         except Exception:
@@ -158,8 +158,8 @@ def send_continue_keystroke(reload_first: bool = True) -> bool:
 
             ps_send = """
             Add-Type -AssemblyName System.Windows.Forms
-            [System.Windows.Forms.SendKeys]::SendWait("continue{ENTER}")
-            """
+            [System.Windows.Forms.SendKeys]::SendWait("%s{ENTER}")
+            """ % RESUME_MSG
             subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_send],
                 capture_output=True,
@@ -180,13 +180,13 @@ def send_continue_keystroke(reload_first: bool = True) -> bool:
             Start-Sleep -Milliseconds 300
             $ws.SendKeys("^r")
             Start-Sleep -Milliseconds 1200
-            $ws.SendKeys("continue{ENTER}")
+            $ws.SendKeys("%s{ENTER}")
             $sent = $true
             break
         }
     }
     if ($sent) { Write-Output "SENT" } else { Write-Output "NOT_FOUND" }
-    """
+    """ % RESUME_MSG
     try:
         CREATE_NO_WINDOW = 0x08000000
         res = subprocess.run(
@@ -238,7 +238,7 @@ def _stop_stale_continue(oc: str, session_id: str = "") -> None:
         for p in psutil.process_iter(["name", "cmdline", "create_time"]):
             try:
                 cmd = p.info.get("cmdline") or []
-                ours = cmd[-1:] == ["continue"] or (cmd[-1:] and (cmd[-1].startswith("opencodebypass: the previous chat") or "the work continues in the chat" in cmd[-1].lower()))
+                ours = cmd[-1:] == [RESUME_MSG] or cmd[-1:] == ["continue"] or (cmd[-1:] and (cmd[-1].startswith("opencodebypass: the previous chat") or "the work continues in the chat" in cmd[-1].lower()))
                 if (p.info.get("name") or "").lower() != exe_name or "run" not in cmd or not ours:
                     continue
                 old = now - float(p.info.get("create_time") or now) > _CONTINUE_MAX_AGE
@@ -451,7 +451,7 @@ def resume_sessions(session_ids: list[str], _retry: bool = False) -> tuple[int, 
             else:
                 kwargs["start_new_session"] = True
             since_ms = time.time() * 1000 - 1500
-            proc = subprocess.Popen([oc, "run", "--session", sid, "continue"], **kwargs)
+            proc = subprocess.Popen([oc, "run", "--session", sid, RESUME_MSG], **kwargs)
             _latest_job[sid] = since_ms
             jobs.append((sid, proc, since_ms, log_path, _retry))
             sent += 1
@@ -505,7 +505,7 @@ def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, s
     # Step 2: Attempt CLI session resume if a session exists
     if sess:
         sess_id, directory, title = sess
-        cmd = [oc, "run", "--session", sess_id, "continue"]
+        cmd = [oc, "run", "--session", sess_id, RESUME_MSG]
         cwd = directory if (directory and os.path.isdir(directory)) else None
         _stop_stale_continue(oc, sess_id)
         try:
@@ -527,7 +527,7 @@ def resume_active_session(session_ids: list[str] | None = None) -> tuple[bool, s
                 kwargs["creationflags"] = 0x08000000 | 0x00000008
             else:
                 kwargs["start_new_session"] = True
-            subprocess.Popen([oc, "run", "--continue", "continue"], **kwargs)
+            subprocess.Popen([oc, "run", "--continue", RESUME_MSG], **kwargs)
             cli_dispatched = True
             details.append("dispatched generic CLI continue")
         except Exception:

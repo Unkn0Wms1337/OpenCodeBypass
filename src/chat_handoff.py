@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from ouc_common import GUARD_DIR, SERVICE_PROXY_PORT, find_opencode_cli, opencode_db_path
+from ouc_common import GUARD_DIR, RESUME_MSG, SERVICE_PROXY_PORT, find_opencode_cli, opencode_db_path
 
 # Off in 3.8: the 2026-11-19 log/report analysis showed real chats hit the per-IP cap, not a per-chat one
 # (docs/research-chat-limit/2026-11-19-findings-per-ip.md), so a new chat doesn't help. OPENCODEBYPASS_NEWCHAT=1 turns it on.
@@ -197,7 +197,7 @@ def build_handoff(session_id: str, original_request: str = "") -> str:
             continue
         if typ == "user":
             text = str(d.get("text") or "").strip()
-            if text and text.lower() not in ("continue", CONTINUE_MSG.lower()) and POINTER_MARK not in text.lower():
+            if text and text.lower() not in ("continue", RESUME_MSG.lower(), CONTINUE_MSG.lower()) and POINTER_MARK not in text.lower():
                 blocks.append(f"**User:** {_short(text, 3000)}")
         elif typ == "assistant":
             texts, tools = [], []

@@ -349,6 +349,8 @@ def _stop_tray() -> None:
 
 _close_handler = None
 
+_screen_epoch = 0  # bumped whenever a screen takes over, cancels pending timers
+
 
 _color_ok = False
 
@@ -682,7 +684,7 @@ def _launch_opencode(exe: Path, proxied: bool) -> None:
 # ---------------------------------------------------------------------------------------------- events
 def _detection(stamp: str = "") -> None:
     """Clear the console and announce the moment the free limit is detected."""
-    global _last_detection, _pending_bypass_until
+    global _last_detection, _pending_bypass_until, _screen_epoch
     now = time.time()
     with _detection_lock:
         if now - _last_detection < 20:  # the same wall shows up in several log lines
@@ -690,27 +692,49 @@ def _detection(stamp: str = "") -> None:
         _last_detection = now
     with _pending_lock:
         _pending_bypass_until = now + BYPASS_WINDOW
+    _screen_epoch += 1  # cancel a pending return to the welcome screen
     _show_console()
     _clear()
-    print(f"{stamp or time.strftime('%H:%M:%S')} Model limit detected.", flush=True)
+    print(f"{stamp or time.strftime('%H:%M:%S')} Model limit {_green('detected')}.", flush=True)
     print("Free messages have ended.")
-    print("Swapping ip. ~12s")
+    print(f"Swapping ip. {_green('~12')}s")
     print()
 
 
 def _confirmed(stamp: str) -> None:
     """Print the bypass line once, and only after the guard verified that the new address works."""
-    global _pending_bypass_until
+    global _pending_bypass_until, _screen_epoch
     now = time.time()
     with _pending_lock:
         if _pending_bypass_until <= now:
             return  # a rotation on its own (proactive hop, retry) is not a bypass
         _pending_bypass_until = 0.0
+    _screen_epoch += 1
     _show_console()
     prefix = f"{stamp} " if stamp else ""
-    print(f"{prefix}Limit bypass successfully", flush=True)
+    print(f"{prefix}Limit bypass {_green('successfully')}", flush=True)
     print("Going to work!")
     print()
+    # A few seconds later the console goes back to its resting welcome screen,
+    # unless a new detection took the screen over in the meantime.
+    epoch = _screen_epoch
+    threading.Timer(5.0, lambda: _rest_screen(epoch)).start()
+
+
+def _rest_screen(epoch: int | None = None) -> None:
+    """The default resting screen of the console: the coloured welcome line."""
+    global _screen_epoch
+    if epoch is not None and epoch != _screen_epoch:
+        return  # something newer is already on screen
+    _screen_epoch += 1
+    _show_console()
+    _clear()
+    _cursor_visible(False)
+    try:
+        print("   " + _green("Welcome") + " to OpenCodeBypass" + _red(" by Unkn0Wms1337"), flush=True)
+        print("   You can start working.", flush=True)
+    finally:
+        _cursor_visible(True)
 
 
 def _report(line: str) -> None:
