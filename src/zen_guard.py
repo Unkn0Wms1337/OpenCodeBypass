@@ -1026,7 +1026,15 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
 
     # 3. WARP / Clean Endpoint mode: rotate IPv6 /64 subnet
     if not warp_bin:
-        append_log(GUARD_LOG_FILE, "wall detected but warp-cli is not installed for WARP rotation")
+        # Fully automatic: no WARP to hop on, so hand the wall to Tor. _maybe_tor_fallback (right after
+        # this) switches at once when Tor is ready, or starts the download in the background; the
+        # backoff + auto_tor_wanted below make the switch happen the moment Tor is up, without the
+        # user having to hit the limit again.
+        append_log(GUARD_LOG_FILE, "wall detected but warp-cli is not installed — letting Tor take over")
+        state["tor_fallback"] = "Cloudflare WARP isn't installed on this PC"
+        state["backoff_until"] = now + BACKOFF_SECONDS
+        state["auto_tor_wanted"] = now
+        _save_state(state)
         return
 
     old_v6 = get_egress_v6(timeout=8.0) or (get_warp_local_v6() or "")
@@ -1074,7 +1082,7 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
                     append_log(
                         GUARD_LOG_FILE,
                         f"try {attempt}: WARP is connected but traffic leaves with your own IP — "
-                        f"not rotating further; OpenCode stays blocked until WARP is repaired",
+                        f"not rotating further; Tor will take over if it is available",
                     )
                     break
                 append_log(GUARD_LOG_FILE, f"try {attempt}: tunnel repair failed")
@@ -1095,8 +1103,11 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
             break
 
         tor_fallback = ""
-        if not new_v6 and not warp_path_leaking(max_age=60):
-            if _egress_mode() in ("warp", "clean") and _auto_tor_enabled() and _tor_available()[0]:
+        if not new_v6:
+            if warp_path_leaking(max_age=60):
+                # The tunnel is broken, not busy: more WARP hops change nothing, Tor is the way out.
+                tor_fallback = "WARP is leaking the real IP"
+            elif _egress_mode() in ("warp", "clean") and _auto_tor_enabled() and _tor_available()[0]:
                 # No free Cloudflare address left: Tor can still give one, so use it instead.
                 tor_fallback = "Cloudflare has no free /64 left for this PC"
                 append_log(GUARD_LOG_FILE,
@@ -1606,7 +1617,13 @@ def _try_tor_fallback(state: dict, warp_bin: str | None, sessions: list[str], no
     ok, why = _tor_available()
     if not ok:
         _prefetch_tor(reason)
-        append_log(GUARD_LOG_FILE, f"{reason} — Tor isn't ready yet ({why}), still trying Cloudflare")
+        # Keep working on it by itself: remember that the switch is wanted, and let the pause end with
+        # the normal "switch as soon as Tor is ready" path instead of waiting for the next wall.
+        if not int(state.get("backoff_until", 0) or 0):
+            state["backoff_until"] = now + BACKOFF_SECONDS
+        state["auto_tor_wanted"] = now
+        _save_state(state)
+        append_log(GUARD_LOG_FILE, f"{reason} — Tor isn't ready yet ({why}), downloading it and switching when ready")
         return False
     pending = state.setdefault("pending", {})
     for sid in sessions:
