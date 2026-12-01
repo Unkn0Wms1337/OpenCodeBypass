@@ -632,6 +632,20 @@ def _apply_wordmark() -> None:
         pass
 
 
+def _ensure_context_guard() -> None:
+    """Give OpenCode the provider's real context limits and install the trimmer.
+
+    Without this, a custom provider keeps OpenCode's small default window, and a
+    long prompt is rejected with the "maximum context length" error even though
+    the provider would accept it. Best effort: a failure must never stop the app.
+    """
+    try:
+        import context_guard
+        context_guard.ensure()
+    except Exception:
+        pass
+
+
 def _launch_opencode(exe: Path, proxied: bool) -> None:
     """Start OpenCode fully detached from this console.
 
@@ -1059,6 +1073,7 @@ def main() -> int:
         _bind_console()
         _set_title()
         _start_tray()
+        _ensure_context_guard()
         threading.Thread(target=_resume_startup, daemon=True).start()
         try:
             import desktop_brand
@@ -1097,6 +1112,7 @@ def main() -> int:
     _wire_service_proxy(proxied)   # also clears stale proxy settings when it is down
 
     _apply_wordmark()
+    _ensure_context_guard()
 
     started = _launch_opencode_verified(exe, proxied)
     if not started and proxied:
