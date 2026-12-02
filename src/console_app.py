@@ -1025,26 +1025,19 @@ def _watch_loop(exe: Path | None = None) -> int:
     return 0
 
 
-def _install_repair_entry() -> None:
-    """At logon, drop proxy settings left behind by a crash/reboot when no proxy is running."""
+def _remove_autostart_entry() -> None:
+    """opencodebypass never adds itself to autostart: remove the logon entry older versions left behind."""
     if sys.platform != "win32":
         return
     try:
         import winreg
-    except Exception:
-        return
-    if getattr(sys, "frozen", False):
-        cmd = f'"{sys.executable}" --fix-stale'
-    else:
-        py = _pythonw()
-        if not py:
-            return
-        cmd = f'"{py}" "{SRC_DIR / "console_app.py"}" --fix-stale'
-    try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                             r"Software\Microsoft\Windows\CurrentVersion\Run",
                             0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "OpenCodeBypassFix", 0, winreg.REG_SZ, cmd)
+            try:
+                winreg.DeleteValue(key, "OpenCodeBypassFix")
+            except FileNotFoundError:
+                pass
     except Exception:
         pass
 
@@ -1113,7 +1106,7 @@ def main() -> int:
     _set_title()
     _welcome()
     _start_tray()
-    _install_repair_entry()
+    _remove_autostart_entry()   # never in autostart: sweep the Run entry older builds installed
     threading.Thread(target=_lock_window, daemon=True).start()
     threading.Thread(target=_keep_visible, daemon=True).start()
 

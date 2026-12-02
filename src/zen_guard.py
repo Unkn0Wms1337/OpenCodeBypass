@@ -359,9 +359,11 @@ def _test_ip_first_enabled() -> bool:
 
 
 # --------------------------------------------------------------- hop-ahead verified race (src/ip_race.py)
-# Instead of one slow hop followed by one slow test, dial fast, test right away, and re-dial
-# immediately when the address comes back used up - usually inside the advertised ~12 s, with
-# a hard cap if the first two candidates are spent. Setting "ip_race" (on by default).
+# Experimental second rotation style: dial fast, test at once, re-dial spent ones inside one call.
+# Off by default: the classic rotation (hop_once: rotate-keys -> reconnect -> confirm egress, up to
+# MAX_HOP_TRIES, then one test) is the original, proven swap. Setting "ip_race": true in
+# app_settings.json turns the race on for those who want to try it.
+
 RACE_BUDGET = 12.0      # the "~12s" promise from the console
 RACE_HARD_CAP = 30.0    # only spent candidates and slow answers may run into this
 RACE_TRIES = 3
@@ -370,9 +372,9 @@ RACE_TRIES = 3
 def _race_enabled() -> bool:
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        return bool(data.get("ip_race", True)) if isinstance(data, dict) else True
+        return bool(data.get("ip_race", False)) if isinstance(data, dict) else False
     except Exception:
-        return True
+        return False
 
 
 def _race_commit(state: dict, ip: str, verdict: str, now: int, change, tag: str) -> None:

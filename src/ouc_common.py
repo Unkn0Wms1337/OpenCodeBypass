@@ -1,4 +1,4 @@
-"""Shared paths, process helpers, WARP controls, and IPv6 utilities (Windows and Linux)."""
+﻿"""Shared paths, process helpers, WARP controls, and IPv6 utilities (Windows and Linux)."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ from pathlib import Path
 from typing import Iterator
 
 APP_NAME = "opencodebypass"
-VERSION = "4.0.6"
+VERSION = "4.0.7"
 BRAND = "opencodebypass"
 # The message opencodebypass sends into a chat to make the model pick the work back up after a limit.
 # (chat_handoff's CONTINUE_MSG is something else: the hand-off note into a brand new chat.)
-RESUME_MSG = "Продолжить"
+RESUME_MSG = "РџСЂРѕРґРѕР»Р¶РёС‚СЊ"
 # Before 3.0 the app was called "Opencode Unlimited". These names are only used to migrate old installs
 # and to recognise (and clean up) what an old version left behind.
 OLD_BRAND = "opencode-unlimited"
