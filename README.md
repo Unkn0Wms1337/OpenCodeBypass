@@ -109,3 +109,7 @@ OpenCodeBypass\
 - `src\zen_guard.py`, `src\warp_keeper.py`, `src\zen_proxy.py` — движок обхода лимитов и локальный прокси.
 - `src\context_guard.py`, `src\context_guard_js.py` — плагин-обход лимита контекста: длинный запрос урезается под окно модели, а не отбивается ошибкой.
 - `src\tor_manager.py` — резервный обход через Tor.
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
