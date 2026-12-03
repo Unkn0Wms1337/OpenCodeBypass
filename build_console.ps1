@@ -99,6 +99,7 @@ $ArgsList = @(
     "--hidden-import", "usage_stats",
     "--hidden-import", "ouc_firewall",
     "--hidden-import", "notices",
+    "--hidden-import", "clean_endpoint",
     "--hidden-import", "context_guard",
     "--hidden-import", "context_guard_js",
     (Join-Path $SrcDir "console_app.py")

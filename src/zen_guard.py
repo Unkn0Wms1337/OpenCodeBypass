@@ -1073,6 +1073,7 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
 
     new_v6 = ""
     tor_fallback = ""
+    ep_healed = False
     with keeper_pause_ctx("zen-guard", seconds=300):
         for attempt in range(1, MAX_HOP_TRIES + 1):
             _heartbeat()
@@ -1094,6 +1095,32 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
                     GUARD_LOG_FILE,
                     f"try {attempt}: WARP returned the same address again ({cand}) — not a new IP",
                 )
+                if attempt >= 2 and not ep_healed:
+                    # openhop's endpoint hop: Cloudflare pins this tunnel to one anycast edge and key
+                    # rotation there keeps handing back the same /64. Benchmark the known clean
+                    # endpoints and move the tunnel to the fastest one: a different PoP usually
+                    # means a different /64. (Nothing is restarted: only WARP's tunnel moves.)
+                    ep_healed = True
+                    append_log(GUARD_LOG_FILE, "the edge is sticky — benchmarking clean WARP endpoints")
+                    try:
+                        from clean_endpoint import auto_heal_warp_endpoint
+                        okh, msgh = auto_heal_warp_endpoint()
+                    except Exception as exc:
+                        okh, msgh = False, str(exc)
+                    append_log(GUARD_LOG_FILE, f"endpoint hop: {msgh}" if okh else f"endpoint hop failed: {msgh}")
+                    if okh:
+                        for _ in range(5):
+                            time.sleep(1.5)
+                            heal_v6 = get_egress_v6(timeout=5.0) or (get_warp_local_v6() or "")
+                            if not heal_v6 or normalize_v6_64(heal_v6) == old_prefix:
+                                continue
+                            if _is_burnt(state, heal_v6):
+                                break
+                            new_v6 = heal_v6
+                            append_log(GUARD_LOG_FILE, f"endpoint hop gave a fresh /64 ({heal_v6}) ✓")
+                            break
+                        if new_v6:
+                            break
                 continue
             if _is_burnt(state, cand):
                 append_log(
