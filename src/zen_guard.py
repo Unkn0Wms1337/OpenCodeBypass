@@ -62,6 +62,7 @@ def _heartbeat() -> None:
     except Exception:
         pass
 MAX_HOP_TRIES = 8
+TOR_HOP_TRIES = 6    # Tor circuits tried per wall before handing the job back to WARP
 BLACKLIST_MAX = 200
 MAX_READ_BYTES = 50_000_000
 
@@ -729,6 +730,63 @@ def _tor_skip_used_up(state: dict) -> int:
         return 0
 
 
+def _tor_egress_ip(timeout: float = 8.0) -> str:
+    """The exit address measured through the Tor SOCKS OpenCode actually uses ("" if Tor is down)."""
+    try:
+        from tor_manager import get_active_tor_target
+        target = get_active_tor_target()
+    except Exception:
+        target = None
+    if not target:
+        return ""
+    try:
+        info = trace_via_socks(target[0], target[1], timeout=timeout)
+        return str(info.get("ip") or "")
+    except Exception:
+        return ""
+
+
+def _tor_fresh_exit(state: dict, old_ip: str, tries: int = TOR_HOP_TRIES) -> tuple[str, str]:
+    """Ask Tor for new circuits until a genuinely fresh, not-yet-used-up exit answers.
+
+    Returns (address, last status message). ("", msg) means every circuit either kept the same exit or
+    landed on one that is already used up today — the caller then falls back to WARP instead of looping.
+    """
+    from tor_manager import rotate_tor_circuit
+
+    last_msg = ""
+    for attempt in range(1, tries + 1):
+        _heartbeat()
+        _tor_skip_used_up(state)
+        ok, msg = rotate_tor_circuit()
+        bump_egress_epoch()
+        if not ok:
+            append_log(GUARD_LOG_FILE, f"Tor try {attempt}/{tries}: {msg or 'circuit rotation failed'}")
+            time.sleep(1.0)
+            continue
+        cand = ""
+        for _ in range(8):          # a new circuit usually answers in 1-3 s
+            time.sleep(1.0)
+            cand = _tor_egress_ip()
+            if cand:
+                break
+        if not cand:
+            append_log(GUARD_LOG_FILE, f"Tor try {attempt}/{tries}: no exit answered — asking for another circuit")
+            last_msg = msg
+            continue
+        if cand == old_ip:
+            append_log(GUARD_LOG_FILE, f"Tor try {attempt}/{tries}: still the same exit ({cand}) — asking for another circuit")
+            last_msg = msg
+            continue
+        if _is_burnt(state, cand):
+            _blacklist_add(state, cand)
+            append_log(GUARD_LOG_FILE, f"Tor try {attempt}/{tries}: {cand} was already used up — asking for another circuit")
+            last_msg = msg
+            continue
+        return cand, msg
+    return "", last_msg
+
+
 # When OpenCode's free messages come back. The 429 FreeUsageLimitError rows in opencode.db carry
 # retryAfterMs: the reset is time_created + retryAfterMs (each address between 00:00 and 01:00 UTC).
 _back_cache: dict = {"at": 0.0, "value": None}
@@ -941,12 +999,13 @@ def _rotate(state: dict, warp_bin: str | None, fresh: bool = False, resume: bool
 
 
 def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fichas.AddressChange,
-                       fresh: bool, resume: bool) -> None:
+                       fresh: bool, resume: bool, fallback: int = 0) -> None:
     """Get a new address in the current connection type and send 'continue' to the chats waiting.
 
     fresh=True: we only just switched to this connection type, so the current address never hit the
     limit and isn't added to the used-up list.
     resume=False (Turbo changing a listed WARP address ahead of time): no chat hit the limit, so no 'continue'.
+    fallback is internal: 0 = normal, 1 = already handed Tor -> WARP once (stops mutual recursion).
     """
     now = int(time.time())
     _heartbeat()
@@ -970,31 +1029,51 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
             except Exception as exc:
                 append_log(GUARD_LOG_FILE, f"Tor ip race failed: {exc}")
         try:
-            from tor_manager import get_active_tor_target, rotate_tor_circuit
-            target = get_active_tor_target()
-            old_ip = state.get("current", "")
+            old_ip = str(state.get("current") or "")
             if fresh:
-                append_log(GUARD_LOG_FILE, f"now on Tor (exit {old_ip or '?'}) — new circuit")
+                append_log(GUARD_LOG_FILE, f"now on Tor (exit {old_ip or '?'}) — getting a new circuit")
             else:
                 append_log(GUARD_LOG_FILE, f"wall detected in Tor mode (exit {old_ip or '?'}) — new circuit")
             if old_ip and not fresh:
                 _blacklist_add(state, old_ip)
-            # Only opencodebypass's own Tor: skip the exits already used up today, so it doesn't land on them again.
+            # Only opencodebypass's own Tor: skip the exits already used up today. Then keep asking for
+            # circuits until the exit is really new AND not spent. The old code never read the new exit
+            # back at all (new_ip stayed "") and could loop forever on used-up addresses.
             skipped = _tor_skip_used_up(state)
-            new_ip, msg = "", ""
-            ok, msg = rotate_tor_circuit()
-            bump_egress_epoch()
+            new_ip, msg = _tor_fresh_exit(state, old_ip)
             state["last_hop"] = now
-            state["hops"] = int(state.get("hops", 0) or 0) + 1
-            _count_new_ip(state)
             if new_ip:
+                state["hops"] = int(state.get("hops", 0) or 0) + 1
+                _count_new_ip(state)
                 state["current"] = new_ip
                 change.used = new_ip != old_ip
+                _save_state(state)
+                skip_note = f" — skipped {skipped} used-up exits" if skipped else ""
+                append_log(GUARD_LOG_FILE, f"Tor rotated #{state['hops']}: {old_ip or '?'} -> {new_ip} "
+                                           f"({msg}){skip_note}")
+                state["last_ok_hop"] = time.time()
+                _dispatch_auto_resume(state)
+                return
+            # No fresh Tor exit in this round. Never sit in Tor and loop: hand the wall back to WARP,
+            # which by now may have new /64s. If WARP is exhausted too, its own dead-end path brings us
+            # back here — so the two keep covering each other instead of one spinning forever.
             _save_state(state)
-            skip_note = f" — skipped {skipped} used-up exits" if skipped else ""
-            append_log(GUARD_LOG_FILE, f"Tor rotated #{state['hops']}: {old_ip or '?'} -> {new_ip or '?'} ({msg}){skip_note}")
-            state["last_ok_hop"] = time.time()
-            _dispatch_auto_resume(state)
+            append_log(GUARD_LOG_FILE, f"Tor gave no fresh exit after {TOR_HOP_TRIES} circuits — "
+                                       f"switching back to WARP automatically")
+            if warp_bin and fallback == 0:
+                try:
+                    from proxy_chain import switch_to_warp
+                    okw, msgw = switch_to_warp()
+                except Exception as exc:
+                    okw, msgw = False, str(exc)
+                if okw:
+                    append_log(GUARD_LOG_FILE, f"back on WARP ({msgw}) — rotating its /64 now")
+                    _rotate_connection(state, warp_bin, "warp", change, fresh=True,
+                                       resume=resume, fallback=1)
+                    return
+                append_log(GUARD_LOG_FILE, f"couldn't switch back to WARP: {msgw}")
+            state["backoff_until"] = now + BACKOFF_SECONDS
+            _save_state(state)
             return
         except Exception as exc:
             append_log(GUARD_LOG_FILE, f"Tor rotation error: {exc}")
@@ -1097,30 +1176,26 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
                 )
                 if attempt >= 2 and not ep_healed:
                     # openhop's endpoint hop: Cloudflare pins this tunnel to one anycast edge and key
-                    # rotation there keeps handing back the same /64. Benchmark the known clean
-                    # endpoints and move the tunnel to the fastest one: a different PoP usually
-                    # means a different /64. (Nothing is restarted: only WARP's tunnel moves.)
+                    # rotation there keeps handing back the same /64. Walk the known clean endpoints
+                    # (fastest first) until one PoP hands back a genuinely fresh /64. Nothing is
+                    # restarted: only WARP's tunnel moves.
                     ep_healed = True
-                    append_log(GUARD_LOG_FILE, "the edge is sticky — benchmarking clean WARP endpoints")
+                    append_log(GUARD_LOG_FILE, "the edge is sticky — trying every clean WARP endpoint")
                     try:
-                        from clean_endpoint import auto_heal_warp_endpoint
-                        okh, msgh = auto_heal_warp_endpoint()
+                        from clean_endpoint import hop_through_clean_endpoints
+                        new_v6, msgh = hop_through_clean_endpoints(
+                            old_prefix,
+                            is_burnt=lambda a: _is_burnt(state, a),
+                            log=lambda m: append_log(GUARD_LOG_FILE, f"endpoint hop: {m}"),
+                        )
                     except Exception as exc:
-                        okh, msgh = False, str(exc)
-                    append_log(GUARD_LOG_FILE, f"endpoint hop: {msgh}" if okh else f"endpoint hop failed: {msgh}")
-                    if okh:
-                        for _ in range(5):
-                            time.sleep(1.5)
-                            heal_v6 = get_egress_v6(timeout=5.0) or (get_warp_local_v6() or "")
-                            if not heal_v6 or normalize_v6_64(heal_v6) == old_prefix:
-                                continue
-                            if _is_burnt(state, heal_v6):
-                                break
-                            new_v6 = heal_v6
-                            append_log(GUARD_LOG_FILE, f"endpoint hop gave a fresh /64 ({heal_v6}) ✓")
-                            break
-                        if new_v6:
-                            break
+                        new_v6, msgh = "", str(exc)
+                    if new_v6:
+                        append_log(GUARD_LOG_FILE, f"endpoint hop gave a fresh /64 ({new_v6}) ✓ — {msgh}")
+                        break
+                    append_log(GUARD_LOG_FILE, f"every clean endpoint is used up ({msgh}) — handing over to Tor")
+                    tor_fallback = "every clean WARP endpoint hands back a used-up /64"
+                    break
                 continue
             if _is_burnt(state, cand):
                 append_log(
@@ -1131,21 +1206,21 @@ def _rotate_connection(state: dict, warp_bin: str | None, mode: str, change: fic
             new_v6 = cand
             break
 
-        tor_fallback = ""
         if not new_v6:
-            if warp_path_leaking(max_age=60):
-                # The tunnel is broken, not busy: more WARP hops change nothing, Tor is the way out.
-                tor_fallback = "WARP is leaking the real IP"
-            elif _egress_mode() in ("warp", "clean") and _auto_tor_enabled() and _tor_available()[0]:
-                # No free Cloudflare address left: Tor can still give one, so use it instead.
-                tor_fallback = "Cloudflare has no free /64 left for this PC"
-                append_log(GUARD_LOG_FILE,
-                           "everything blacklisted — switching to Tor instead of recycling a used-up block")
-            else:
-                append_log(GUARD_LOG_FILE, "everything blacklisted — recycling oldest block")
-                cand = hop_once(warp_bin)
-                if cand:
-                    new_v6 = cand
+            if not tor_fallback:
+                if warp_path_leaking(max_age=60):
+                    # The tunnel is broken, not busy: more WARP hops change nothing, Tor is the way out.
+                    tor_fallback = "WARP is leaking the real IP"
+                elif _egress_mode() in ("warp", "clean") and _auto_tor_enabled() and _tor_available()[0]:
+                    # No free Cloudflare address left: Tor can still give one, so use it instead.
+                    tor_fallback = "Cloudflare has no free /64 left for this PC"
+                    append_log(GUARD_LOG_FILE,
+                               "everything blacklisted — switching to Tor instead of recycling a used-up block")
+                else:
+                    append_log(GUARD_LOG_FILE, "everything blacklisted — recycling oldest block")
+                    cand = hop_once(warp_bin)
+                    if cand:
+                        new_v6 = cand
 
     if tor_fallback:
         state["last_hop"] = now
@@ -1463,11 +1538,44 @@ def _egress_mode() -> str:
         return "warp"
 
 
+_tor_live_cache: dict = {"at": 0.0, "ok": None}
+
+
+def _tor_live() -> bool:
+    """True when a running Tor can really reach the internet (cached for 5 minutes).
+
+    A listening SOCKS port is not enough: on networks where Tor is blocked the port accepts
+    connections and every circuit dies. Without this check the guard kept leaving a working WARP
+    for Tor, then spent a minute on circuits that could never answer.
+    """
+    try:
+        from tor_manager import get_active_tor_target
+    except Exception:
+        return False
+    if not get_active_tor_target():
+        return False
+    now = time.time()
+    cached = _tor_live_cache.get("ok")
+    if cached is not None and now - float(_tor_live_cache.get("at", 0) or 0) < 300:
+        return bool(cached)
+    ok = bool(_tor_egress_ip(timeout=6.0))
+    _tor_live_cache.update(at=now, ok=ok)
+    if not ok:
+        append_log(GUARD_LOG_FILE, "Tor is running but can't reach the internet on this network — "
+                                   "staying on WARP for now")
+    return ok
+
+
 def _tor_available() -> tuple[bool, str]:
-    """Tor already running, or installed so it can start in seconds. (No download here: that can take minutes.)"""
+    """Tor usable now, or installed so it can start in seconds. (No download here: that can take minutes.)"""
     try:
         from tor_manager import find_tor_exe, get_active_tor_target
-        if get_active_tor_target() or find_tor_exe():
+        target = get_active_tor_target()
+        if target:
+            if _tor_live():
+                return True, ""
+            return False, "Tor is running but can't reach the internet here"
+        if find_tor_exe():
             return True, ""
         return False, "Tor isn't installed yet"
     except Exception as exc:

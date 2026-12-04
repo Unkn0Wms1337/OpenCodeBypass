@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 
 APP_NAME = "opencodebypass"
-VERSION = "4.0.8"
+VERSION = "4.1.0"
 BRAND = "opencodebypass"
 # The message opencodebypass sends into a chat to make the model pick the work back up after a limit.
 # (chat_handoff's CONTINUE_MSG is something else: the hand-off note into a brand new chat.)
@@ -91,7 +91,10 @@ OLD_TASK_GUARD = "OpencodeUnlimited-Guard"
 OLD_MUTEX_KEEPER = "OpencodeUnlimitedKeeper"
 OLD_MUTEX_GUARD = "OpencodeUnlimitedGuard"
 OLD_FW_RULE_PREFIX = "OUC_LEAKGUARD_"
-SERVICE_PROXY_PORT = int(os.environ.get("OUC_SERVICE_PROXY_PORT", "41987"))
+# Our own port, deliberately different from openhop's 41987: when both tools are installed, whichever
+# started first would otherwise hold the port and every rotation of the other one would measure/rotate a
+# proxy it doesn't control (that is how Tor mode ended up "rotating" while traffic still left via WARP).
+SERVICE_PROXY_PORT = int(os.environ.get("OUC_SERVICE_PROXY_PORT", "41989"))
 
 if IS_WINDOWS:
     _WARP_CANDIDATES = (
@@ -807,17 +810,20 @@ def get_egress_v6(timeout: float = 6.0) -> str:
 
 
 def _get_egress_v6_other(timeout: float = 6.0) -> str:
-    """Egress check for the non-WARP modes (Tor / clean endpoint / custom): the old behaviour."""
+    """Egress check for the non-WARP modes. Every mode is measured **through its own tunnel**.
+
+    This matters most for Tor: the old code tried 9050/9150 and then silently fell through to a native
+    `curl -6`, so when Tor ran on another port (or was down) it reported the WARP/real IPv6 address as
+    the "Tor exit". The guard then believed every rotation had worked while OpenCode never left on Tor
+    at all. Now Tor mode only ever reports an address measured through Tor, and "" when Tor isn't
+    reachable — which the guard treats as "rotation failed" and falls back to WARP.
+    """
     curl = shutil.which("curl.exe") or shutil.which("curl")
     endpoints = (
         "https://cloudflare.com/cdn-cgi/trace",
-        "https://[2606:4700:4700::1111]/cdn-cgi/trace",
         "https://api64.ipify.org",
         "https://1.1.1.1/cdn-cgi/trace",
     )
-    # Some WARP setups only give an IPv4 exit. Keep the first IPv4 seen and return it when no IPv6
-    # shows up, instead of "" (which left the UI on "Checking IP" forever and made every rotation "fail").
-    v4_seen: list[str] = []
 
     scope = current_warp_scope()
     mode = "warp"
@@ -835,49 +841,60 @@ def _get_egress_v6_other(timeout: float = 6.0) -> str:
                 if line.startswith("ip="):
                     cand = line.split("=", 1)[1].strip()
                     break
-        if not cand:
-            return ""
         try:
-            ip = ipaddress.ip_address(cand)
+            ipaddress.ip_address(cand)
         except ValueError:
             return ""
-        if ip.version == 6:
-            return cand
-        if not v4_seen:
-            v4_seen.append(cand)
+        return cand
+
+    def _via(proxy_url: str) -> str:
+        if not curl:
+            return ""
+        for ep in endpoints:
+            try:
+                res = run_hidden(
+                    [curl, "-x", proxy_url, "-s", "-m", str(max(3, int(timeout))), ep],
+                    timeout=timeout + 1.5,
+                )
+                cand = _extract_ip(res.stdout.strip())
+                if cand:
+                    return cand
+            except Exception:
+                pass
         return ""
 
+    # 1. Tor: ask Tor itself which exit carries the traffic. No Tor -> no address (never the real one).
+    if mode == "tor":
+        try:
+            from tor_manager import get_active_tor_target
+            target = get_active_tor_target()
+        except Exception:
+            target = None
+        if not target:
+            return ""
+        return _via(f"socks5h://{target[0]}:{target[1]}")
+
+    # 2. Custom proxy: measure through the configured proxy, not through the bare connection.
+    if mode == "custom":
+        try:
+            from proxy_chain import get_egress_config
+            cfg = get_egress_config()
+            addr = str(cfg.get("custom_proxy") or "").strip()
+            scheme = "socks5h" if str(cfg.get("custom_type") or "socks5").lower().startswith("socks") else "http"
+            if addr:
+                return _via(f"{scheme}://{addr}")
+        except Exception:
+            pass
+        return ""
+
+    # 3. Isolated WARP scope: probe via WARP's own SOCKS5 proxy.
+    if mode in ("warp", "clean") and scope == "isolated":
+        cand = _via("socks5h://127.0.0.1:40000")
+        if cand:
+            return cand
+
+    # 4. TUN scope or native path: probe native IPv6 (-6), then the plain connection.
     if curl:
-        # 1. Isolated WARP scope: probe via SOCKS5 proxy port 40000
-        if mode == "warp" and scope == "isolated":
-            for ep in endpoints:
-                try:
-                    res = run_hidden(
-                        [curl, "-x", "socks5h://127.0.0.1:40000", "-s", "-m", str(int(timeout)), ep],
-                        timeout=timeout + 1.0,
-                    )
-                    cand = _extract_ip(res.stdout.strip())
-                    if cand:
-                        return cand
-                except Exception:
-                    pass
-
-        # 2. Tor mode: probe via Tor SOCKS5
-        elif mode == "tor":
-            for p in (9050, 9150):
-                for ep in endpoints:
-                    try:
-                        res = run_hidden(
-                            [curl, "-x", f"socks5h://127.0.0.1:{p}", "-s", "-m", str(int(timeout)), ep],
-                            timeout=timeout + 1.0,
-                        )
-                        cand = _extract_ip(res.stdout.strip())
-                        if cand:
-                            return cand
-                    except Exception:
-                        pass
-
-        # 3. TUN scope or fallback: probe native IPv6 (-6)
         for ep in endpoints:
             try:
                 res = run_hidden(
@@ -890,19 +907,16 @@ def _get_egress_v6_other(timeout: float = 6.0) -> str:
             except Exception:
                 pass
 
-    # Direct urllib fallback (for TUN mode)
-    if scope != "isolated":
-        for ep in endpoints:
-            try:
-                req = urllib.request.Request(ep, headers={"User-Agent": "curl/8.0"})
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    text = resp.read().decode("utf-8", errors="replace").strip()
-                    cand = _extract_ip(text)
-                    if cand:
-                        return cand
-            except Exception:
-                pass
-    return v4_seen[0] if v4_seen else ""
+    for ep in endpoints:
+        try:
+            req = urllib.request.Request(ep, headers={"User-Agent": "curl/8.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                cand = _extract_ip(resp.read().decode("utf-8", errors="replace").strip())
+                if cand:
+                    return cand
+        except Exception:
+            pass
+    return ""
 
 
 def normalize_v6_64(addr: str) -> str:

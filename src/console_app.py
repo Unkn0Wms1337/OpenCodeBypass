@@ -45,7 +45,7 @@ GUARD_LOG = DEST_DIR / "guard" / "guard.log"
 OPENCODE_LOG = Path.home() / ".local" / "share" / "opencode" / "log" / "opencode.log"
 SERVICE_FILE = Path.home() / ".config" / "opencode" / "service.json"
 
-PROXY_PORT = 41987
+PROXY_PORT = int(os.environ.get("OUC_SERVICE_PROXY_PORT", "41989"))
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
 PROXY_ARGS = f"--proxy-server={PROXY_URL} --proxy-bypass-list=127.0.0.1;localhost;::1;*.local"
 WORKERS = (("keeper", "warp_keeper.py"), ("guard", "zen_guard.py"))
@@ -599,9 +599,45 @@ def _desktop_processes(exe: Path) -> list:
     return found
 
 
+def _stop_opencode_service() -> None:
+    """Stop the model-backend service so the relaunched OpenCode reads the fresh proxy env.
+
+    The service (`opencode-cli.exe serve --service`) is a separate, detached process. Closing the
+    desktop window does not always end it, and a surviving service keeps the environment it was
+    started with — so after we write the new proxy into service.json it would still send requests
+    directly. Killing it here makes the relaunch pick the proxy up every time.
+    """
+    try:
+        import psutil
+    except Exception:
+        return
+    victims = []
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name not in ("opencode-cli.exe", "opencode-cli"):
+                continue
+            cmd = " ".join(proc.info.get("cmdline") or [])
+            if "serve" in cmd and "--service" in cmd:
+                victims.append(proc)
+        except Exception:
+            continue
+    for proc in victims:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if victims:
+        try:
+            psutil.wait_procs(victims, timeout=5)
+        except Exception:
+            pass
+
+
 def _close_opencode(exe: Path) -> bool:
     procs = _desktop_processes(exe)
     if not procs:
+        _stop_opencode_service()
         return True
     for proc in procs:
         try:
@@ -618,6 +654,7 @@ def _close_opencode(exe: Path) -> bool:
             pass
     if alive:
         psutil.wait_procs(alive, timeout=5)
+    _stop_opencode_service()
     for _ in range(20):
         if not _desktop_processes(exe):
             return True

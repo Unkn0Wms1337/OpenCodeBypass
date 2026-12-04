@@ -330,7 +330,7 @@ def main() -> int:
     append_log(KEEPER_LOG_FILE, f"keeper up (tick={TICK_SECONDS}s, warp={'found' if warp_bin else 'none'})")
     _heartbeat()
 
-    # 1. ALWAYS keep the desktop/service proxy on port 41987 alive so OpenCode can route in all modes.
+    # 1. ALWAYS keep the desktop/service proxy on our own port alive so OpenCode can route in all modes.
     # A watchdog (re)binds it within seconds whenever nothing is listening (e.g. the port was held by
     # another process that exited), which is what previously caused long ECONNREFUSED outages.
     threading.Thread(target=_proxy_watchdog, daemon=True).start()

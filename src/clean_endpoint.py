@@ -16,7 +16,16 @@ import socket
 import subprocess
 import time
 
-from ouc_common import L, ensure_warp_protocol, preferred_warp_protocol, run_warp, warp_status
+from ouc_common import (
+    L,
+    ensure_warp_protocol,
+    get_egress_v6,
+    get_warp_local_v6,
+    normalize_v6_64,
+    preferred_warp_protocol,
+    run_warp,
+    warp_status,
+)
 
 KNOWN_CLEAN_ENDPOINTS = (
     # Standard Cloudflare WireGuard (Port 2408)
@@ -133,6 +142,20 @@ def reset_custom_endpoint() -> tuple[bool, str]:
 
 def auto_heal_warp_endpoint(timeout: float = 1.0) -> tuple[bool, str]:
     """Benchmark clean endpoints concurrently and connect to the fastest available one."""
+    results = rank_clean_endpoints(timeout)
+    if not results:
+        return False, L("No entry point answered.", "Ningún punto de entrada respondió.")
+
+    fastest_lat, fastest_ep = results[0]
+    ok, msg = set_custom_endpoint(fastest_ep)
+    if ok:
+        return True, L(f"Using the fastest entry point: {fastest_ep} ({fastest_lat} ms)",
+                       f"Usando el punto de entrada más rápido: {fastest_ep} ({fastest_lat} ms)")
+    return False, msg
+
+
+def rank_clean_endpoints(timeout: float = 1.0) -> list[tuple[float, str]]:
+    """All reachable clean endpoints, fastest first: [(latency_ms, endpoint), ...]."""
     from concurrent.futures import ThreadPoolExecutor
 
     results: list[tuple[float, str]] = []
@@ -149,14 +172,64 @@ def auto_heal_warp_endpoint(timeout: float = 1.0) -> tuple[bool, str]:
                     results.append((lat, ep))
             except Exception:
                 pass
-
-    if not results:
-        return False, L("No entry point answered.", "Ningún punto de entrada respondió.")
-
     results.sort(key=lambda x: x[0])
-    fastest_lat, fastest_ep = results[0]
-    ok, msg = set_custom_endpoint(fastest_ep)
-    if ok:
-        return True, L(f"Using the fastest entry point: {fastest_ep} ({fastest_lat} ms)",
-                       f"Usando el punto de entrada más rápido: {fastest_ep} ({fastest_lat} ms)")
-    return False, msg
+    return results
+
+
+def hop_through_clean_endpoints(
+    old_prefix: str,
+    is_burnt=None,
+    connect_wait: float = 7.0,
+    timeout: float = 1.0,
+    budget: float = 90.0,
+    log=None,
+) -> tuple[str, str]:
+    """Try clean endpoints one by one until one forces a fresh, not used-up /64.
+
+    auto_heal_warp_endpoint() only ever picked the fastest endpoint; if that PoP handed back the same
+    /64 the guard gave up, went back to `hop_once` (which resets the endpoint) and looped. This sweep
+    actually walks the whole ranked list, verifies the egress after each move, and keeps the first
+    endpoint that produces a new address. Nothing is restarted: only warp-cli commands are issued.
+    """
+    ranked = rank_clean_endpoints(timeout)
+    if not ranked:
+        return "", L("No entry point answered.", "Ningún punto de entrada respondió.")
+
+    def _say(text: str) -> None:
+        if log:
+            try:
+                log(text)
+            except Exception:
+                pass
+
+    tried = 0
+    started = time.time()
+    for lat, ep in ranked:
+        if time.time() - started > budget:
+            _say(f"endpoint budget ({int(budget)}s) used up — stopping the sweep")
+            break
+        tried += 1
+        _say(f"endpoint {tried}/{len(ranked)}: {ep} ({lat} ms)")
+        ok, msg = set_custom_endpoint(ep)
+        if not ok:
+            _say(f"  couldn't use {ep}: {msg}")
+            continue
+        deadline = time.time() + max(3.0, connect_wait)
+        while time.time() < deadline:
+            time.sleep(1.0)
+            cand = get_egress_v6(timeout=5.0) or (get_warp_local_v6() or "")
+            if not cand:
+                continue
+            if old_prefix and normalize_v6_64(cand) == old_prefix:
+                continue
+            if is_burnt:
+                try:
+                    if is_burnt(cand):
+                        _say(f"  {ep} gave {cand}, but it was already used up — next endpoint")
+                        break
+                except Exception:
+                    pass
+            _say(f"  {ep} gave a fresh address: {cand} ✓")
+            return cand, f"{ep} ({lat} ms)"
+    return "", L("No clean endpoint gave a fresh address.",
+                 "Ningún punto de entrada dio una dirección nueva.")

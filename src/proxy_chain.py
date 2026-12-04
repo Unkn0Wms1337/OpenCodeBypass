@@ -132,6 +132,25 @@ def switch_back_from_auto_tor(now: float | None = None) -> bool:
     return True
 
 
+def switch_to_warp() -> tuple[bool, str]:
+    """Move OpenCode back to Cloudflare WARP right now (used when Tor has no fresh exit left).
+
+    Unlike switch_back_from_auto_tor() this is deliberate and closes OpenCode's Tor tunnels, so the
+    'continue' after the WARP hop leaves on the new WARP address instead of the spent Tor exit.
+    """
+    from ouc_common import bump_egress_epoch, find_warp_cli
+
+    cfg = get_egress_config()
+    if cfg.get("mode") in ("warp", "clean"):
+        return True, "already on WARP"
+    if not find_warp_cli():
+        return False, "Cloudflare WARP isn't installed"
+    set_egress_config("warp", str(cfg.get("custom_proxy", "127.0.0.1:10808")),
+                      str(cfg.get("custom_type", "socks5")), cfg.get("warp_scope"))
+    bump_egress_epoch()
+    return True, "switched back to WARP"
+
+
 PROXY_INDEX_FILE = LANE_DIR / "custom_proxy_index.txt"
 
 
